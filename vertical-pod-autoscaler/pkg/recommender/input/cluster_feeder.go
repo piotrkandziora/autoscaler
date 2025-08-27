@@ -498,6 +498,21 @@ func (feeder *clusterStateFeeder) LoadPods() {
 }
 
 func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
+	// Process any pending OOM events first, before adding new metrics
+	// This ensures OOM bumps are applied before regular metrics that might override them
+LoopOOM:
+	for {
+		select {
+		case oomInfo := <-feeder.oomChan:
+			klog.V(3).InfoS("OOM detected", "oomInfo", oomInfo)
+			if err := feeder.clusterState.RecordOOM(oomInfo.ContainerID, oomInfo.Timestamp, oomInfo.Memory); err != nil {
+				klog.V(0).InfoS("Failed to record OOM", "oomInfo", oomInfo, "error", err)
+			}
+		default:
+			break LoopOOM
+		}
+	}
+
 	containersMetrics, err := feeder.metricsClient.GetContainersMetrics(ctx)
 	if err != nil {
 		klog.ErrorS(err, "Cannot get ContainerMetricsSnapshot from MetricsClient")
@@ -528,18 +543,6 @@ func (feeder *clusterStateFeeder) LoadRealTimeMetrics(ctx context.Context) {
 		}
 	}
 	klog.V(3).InfoS("ClusterSpec fed with ContainerUsageSamples", "sampleCount", sampleCount, "containerCount", len(containersMetrics), "droppedSampleCount", droppedSampleCount)
-Loop:
-	for {
-		select {
-		case oomInfo := <-feeder.oomChan:
-			klog.V(3).InfoS("OOM detected", "oomInfo", oomInfo)
-			if err = feeder.clusterState.RecordOOM(oomInfo.ContainerID, oomInfo.Timestamp, oomInfo.Memory); err != nil {
-				klog.V(0).InfoS("Failed to record OOM", "oomInfo", oomInfo, "error", err)
-			}
-		default:
-			break Loop
-		}
-	}
 	metrics_recommender.RecordAggregateContainerStatesCount(feeder.clusterState.StateMapSize())
 }
 

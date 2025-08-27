@@ -58,6 +58,11 @@ type ContainerState struct {
 	lastMemorySampleStart time.Time
 	// Aggregation to add usage samples to.
 	aggregator ContainerStateAggregator
+	// Last OOM event information preserved across window boundaries
+	lastOOMInfo struct {
+		timestamp time.Time
+		memory    ResourceAmount
+	}
 }
 
 // NewContainerState returns a new ContainerState.
@@ -159,8 +164,21 @@ func (container *ContainerState) addMemorySample(sample *ContainerUsageSample, i
 		memoryAggregationInterval := GetAggregationsConfig().MemoryAggregationInterval
 		shift := ts.Sub(container.WindowEnd).Truncate(memoryAggregationInterval) + memoryAggregationInterval
 		container.WindowEnd = container.WindowEnd.Add(shift)
+		
+		// Preserve OOM peak if it occurred recently (within the last aggregation window)
+		// This ensures OOM bumps are not lost when using Prometheus storage
+		if container.oomPeak > 0 && !container.lastOOMInfo.timestamp.IsZero() {
+			timeSinceOOM := ts.Sub(container.lastOOMInfo.timestamp)
+			if timeSinceOOM < memoryAggregationInterval*2 {
+				// Carry over the OOM peak to the new window
+				container.oomPeak = container.lastOOMInfo.memory
+			} else {
+				container.oomPeak = 0
+			}
+		} else {
+			container.oomPeak = 0
+		}
 		container.memoryPeak = 0
-		container.oomPeak = 0
 		addNewPeak = true
 	}
 	container.observeQualityMetrics(sample.Usage, isOOM, corev1.ResourceMemory)
@@ -191,6 +209,10 @@ func (container *ContainerState) RecordOOM(timestamp time.Time, requestedMemory 
 	memoryUsed := ResourceAmountMax(requestedMemory, container.memoryPeak)
 	memoryNeeded := ResourceAmountMax(memoryUsed+MemoryAmountFromBytes(GetAggregationsConfig().OOMMinBumpUp),
 		ScaleResource(memoryUsed, GetAggregationsConfig().OOMBumpUpRatio))
+
+	// Store OOM information to preserve across window boundaries
+	container.lastOOMInfo.timestamp = timestamp
+	container.lastOOMInfo.memory = memoryNeeded
 
 	oomMemorySample := ContainerUsageSample{
 		MeasureStart: timestamp,
